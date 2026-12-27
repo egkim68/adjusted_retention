@@ -17,7 +17,8 @@
 adjusted_retention <- function(data, start, k, lag,
                                breaks = c(0, 1, 2, 3, 4, 6, 8, 11, 16, 24, Inf)) {
   periods <- sort(unique(data$period))
-  stopifnot(start %in% periods, (start + lag) %in% periods)
+  if (any(diff(periods) != 1)) stop("Periods must be consecutive whole numbers (for example 2010, 2011, 2012).")
+  if (!(start %in% periods) || !((start + lag) %in% periods)) stop("The data do not cover the start period plus the lag.")
   members <- function(p) data$id[data$period == p]
 
   # Uninterrupted duration of every member in every period:
