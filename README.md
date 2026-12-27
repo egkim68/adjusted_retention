@@ -1,11 +1,18 @@
-# Rank or Continuity? Continuity-Adjusted Excess Persistence in Ranked Lists
+# A Duration-Adjusted Retention Indicator for Ranked Lists
 
-Simulation code for the paper. R, base packages only. Run from this folder:
+Simulation code for the paper. R 4.3 or later, base packages only.
 
-    SIM_MODE=confirm SIM_OUTPUT_ROOT=out SIM_CORES=2 Rscript persistence_continuity_sim.R
-    SIM_MODE=confirm SIM_OUTPUT_ROOT=out Rscript make_tables_continuity.R
-    SIM_MODE=confirm SIM_OUTPUT_ROOT=out Rscript make_figures_continuity.R
+## How to run
 
-* `docs/PROTOCOL_continuity_v5.md`: frozen protocol (hypotheses, margins, amendment).
-* `docs/FREEZE_continuity.txt`: SHA-256 checksums of the simulation script, tables script, and protocol.
-* Seeds: pilot 1101, exploration 7931, confirmation 9523. Output folders are created automatically; figures are PNG files.
+Open `adjusted_retention.R`, set `OUT_ROOT` (the output folder is created automatically), and copy and paste the whole file into the R console. The run takes about 12-20 minutes. It writes the replication data, the hypothesis tests and tables (CSV), and the figures (PNG), and it ends by checking the results against the published values. The numbers are identical on Windows, macOS, and Linux.
+
+## Files
+
+* `adjusted_retention.R`: complete code (simulation, tests and tables, figures, check).
+* `frozen/`: the simulation and tables scripts and the protocol as frozen before the confirmatory run, with their SHA-256 checksums (`FREEZE_continuity.txt`). `adjusted_retention.R` contains these scripts unchanged.
+
+Seeds: pilot 1101, exploration 7931, confirmation 9523.
+
+## Terms
+
+The code and protocol use earlier names. `Pi` is relative retention, `PiC` is adjusted retention (10 duration classes), `PiC5` is adjusted retention with 5 classes, and "continuity" or `ten` is uninterrupted duration on the list.
