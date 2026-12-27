@@ -507,17 +507,29 @@ panel_depths <- c(0, 10, 20, 50)
 panel_titles <- c("Depth-weighted", "Top 10", "Top 20", "Top 50")
 
 png(file.path(FIG_DIR, "Fig_scenarios.png"), width = 5200, height = 3700, res = 1000)
-layout(rbind(1:4, c(5, 5, 5, 5)), widths = c(2.75, 1, 1, 1), heights = c(6.4, 1.3))
+layout(rbind(1:5, c(6, 6, 6, 6, 6)), widths = c(1.75, 1, 1, 1, 1), heights = c(6.4, 1.3))
+
+# Scenario names in their own column, so that the four panels have equal width
+par(mar = c(5.6, 0, 2.4, 0.3))
+plot(NA, xlim = c(0, 1), ylim = c(0.5, length(y) + 0.5), axes = FALSE, xlab = "", ylab = "")
+text(1, y, axis_names[scen_names], adj = 1, cex = 0.95, xpd = NA)
+
 for (j in seq_along(panel_depths)) {
   d <- fig_scen[fig_scen$depth == panel_depths[j], ]
   d <- d[match(scen_names, d$label), ]
-  par(mar = c(5.6, if (j == 1) 9.6 else 0.5, 2.4, 0.5), mgp = c(3.4, 0.7, 0))
+  par(mar = c(5.6, 0.5, 2.4, 0.5), mgp = c(3.4, 0.7, 0))
   plot(NA, xlim = c(-0.05, 1), ylim = c(0.5, length(y) + 0.5), yaxt = "n",
        xlab = "Indicator\nvalue", ylab = "", main = panel_titles[j],
        cex.main = 1.05, cex.lab = 1, cex.axis = 0.95)
+  grid_col <- "grey90"
+  if (panel_depths[j] == 0) {   # shade the depth-weighted summary
+    u <- par("usr")
+    rect(u[1], u[3], u[2], u[4], col = "grey93", border = NA)
+    grid_col <- "white"
+    box()
+  }
   abline(v = 0, col = "grey50")
-  abline(h = y, col = "grey90")
-  if (j == 1) axis(2, y, axis_names[scen_names], las = 1, cex.axis = 0.95, tick = FALSE)
+  abline(h = y, col = grid_col)
   points(d$Pi, y + 0.17, pch = 17, col = COL_REL, cex = 0.9)
   points(d$PiC, y - 0.17, pch = 16, col = COL_ADJ, cex = 0.9)
 }
