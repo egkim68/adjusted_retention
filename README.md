@@ -34,10 +34,16 @@ Open `adjusted_retention.R`, set `OUT_ROOT` to any folder, and paste the whole
 file into the R console. It takes about 12-20 minutes, writes the tables (CSV)
 and figures (PNG), and ends by checking the results against the paper.
 
+Two short scripts cover the rest of the paper. Run them from this folder.
+
+* `linked_trait_check.R`: the additional run with hidden stability linked to rank (Table 3, lower part). About a minute.
+* `arwu_example.R`: the ARWU illustration in Appendix B. The ranking data are not included; copy the top 20 of each year from the ShanghaiRanking website into a CSV file as described at the top of the script.
+
 ## Files
 
 * `compute_adjusted_retention.R`: the indicator for your own data, with the worked example of Appendix B.
 * `adjusted_retention.R`: the full simulation, tests, tables, and figures.
+* `linked_trait_check.R` and `arwu_example.R`: the additional run and the ARWU illustration.
 * `frozen/`: the scripts and protocol as frozen before the confirmatory run, with their SHA-256 checksums. `adjusted_retention.R` does the same computations in a more readable form and gives identical results.
 
 Seeds: pilot 1101, exploration 7931, confirmation 9523. In the code, `Pi` is relative retention, `PiC` is adjusted retention (10 duration classes), and `PiC5` uses 5 classes.
