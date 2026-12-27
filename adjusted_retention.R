@@ -1,222 +1,601 @@
-# =====================================================================================
 # A Duration-Adjusted Retention Indicator for Ranked Lists
-# Complete code: simulation, hypothesis tests, tables, and figures in one file.
-# R 4.3 or later, base packages only. Works on Windows, macOS, and Linux.
-# HOW TO RUN: set OUT_ROOT below, then copy and paste this whole file into the R console.
-# The output folder is created automatically. Run time: about 12-20 minutes.
-# =====================================================================================
+# Eungi Kim, Keimyung University
+#
+# This one file runs the whole study: the simulation, the hypothesis tests,
+# the tables, and the figures. It needs R 4.3 or later and base R only.
+#
+# To run it, set OUT_ROOT below and paste the whole file into the R console
+# (or source it). The output folder is created for you. A full run takes
+# about 12-20 minutes and ends by comparing the results with the paper.
+#
+# The scripts in frozen/ are the versions fixed before the confirmatory run.
+# This file does the same computations, rewritten to be easier to read.
+#
+# Names used in the code:
+#   Pi    relative retention (random-exit benchmark)
+#   PiC   adjusted retention with 10 duration classes (the main indicator)
+#   PiC5  adjusted retention with 5 coarse classes
+#   depth 0 means the depth-weighted summary; 5, 10, 20, 50 are top-k cohorts
 
-OUT_ROOT <- "C:/adjusted_retention/output"   # where results are written; change as needed
-MODE_RUN <- "confirm"   # "confirm" reproduces the paper; "explore" reproduces the exploratory run
 
-dir.create(OUT_ROOT, recursive = TRUE, showWarnings = FALSE)
-Sys.setenv(SIM_MODE = MODE_RUN, SIM_OUTPUT_ROOT = OUT_ROOT, SIM_CORES = "2")
+# Settings ---------------------------------------------------------------
+
+OUT_ROOT <- "C:/adjusted_retention/output"   # change this to any folder
+MODE <- "confirm"   # "confirm" = the paper, "explore" = exploratory run, "pilot" = quick test
+
+SEEDS <- c(pilot = 1101L, explore = 7931L, confirm = 9523L)
+N_REPS <- c(pilot = 20L, explore = 150L, confirm = 500L)[[MODE]]
+N_REPS_SENS <- c(pilot = 5L, explore = 60L, confirm = 200L)[[MODE]]
+
+OUT_DIR <- file.path(OUT_ROOT, paste0("continuity_", MODE))
+TAB_DIR <- file.path(OUT_DIR, "tables")
+FIG_DIR <- file.path(OUT_DIR, "figures")
+for (folder in c(OUT_DIR, TAB_DIR, FIG_DIR)) {
+  dir.create(folder, recursive = TRUE, showWarnings = FALSE)
+}
+
+# The list
+LIST_SIZE <- 200L      # members on the list
+EXIT_RATE <- 0.10      # share of members replaced each period
+N_PERIODS <- 46L       # periods simulated; the first 20 are burn-in
+START_PERIODS <- c(21L, 24L, 27L, 30L, 33L, 36L)   # where cohorts are formed
+LAGS <- c(1L, 2L, 3L, 5L, 10L)                     # follow-up lengths
+DEPTHS <- c(5L, 10L, 20L, 50L)                     # top-k cohorts
+
+# The transitory part of each member's score is an AR(1) process
+AR_COEF <- 0.7
+AR_SD <- 0.7   # stationary standard deviation
+
+# Duration classes, written as break points for cut()
+# Coarse: 1, 2, 3-4, 5-8, 9+ periods
+# Fine:   1, 2, 3, 4, 5-6, 7-8, 9-11, 12-16, 17-24, 25+ periods
+CLASSES_COARSE <- c(0, 1, 2, 4, 8, Inf)
+CLASSES_FINE <- c(0, 1, 2, 3, 4, 6, 8, 11, 16, 24, Inf)
+
+# The 54 conditions: rank effect, duration dependence, duration-rank link,
+# and hidden stability
+CONDITIONS <- expand.grid(beta = c(0, 1, 2), delta = c(0, 0.5, 1),
+                          lambda = c(0, 0.5, 1), gamma = c(0, 1))
+if (MODE == "pilot") CONDITIONS <- CONDITIONS[c(1, 27, 28, 54), ]
+
+# Sensitivity runs: four scenarios with other list sizes and exit rates
+sens_sizes <- expand.grid(N = c(50L, 800L), EXIT = c(0.05, 0.20))
+SENS_CONDITIONS <- rbind(
+  cbind(sens_sizes, beta = 0, delta = 0,   lambda = 0,   gamma = 0),
+  cbind(sens_sizes, beta = 0, delta = 1,   lambda = 1,   gamma = 0),
+  cbind(sens_sizes, beta = 1, delta = 0.5, lambda = 0.5, gamma = 1),
+  cbind(sens_sizes, beta = 2, delta = 1,   lambda = 1,   gamma = 0)
+)
+
+
+# Random numbers -----------------------------------------------------------
+#
+# The published run used parallel::mclapply on two cores, with one
+# L'Ecuyer-CMRG stream per core. mclapply does not run in parallel on
+# Windows, so this version runs the same two streams one after the other.
+# The numbers come out identical on every system.
+
 RNGkind("L'Ecuyer-CMRG")
+
+run_in_two_streams <- function(items, fun, n_streams = 2L) {
+  n_streams <- min(n_streams, length(items))
+  if (n_streams < 2L) return(lapply(items, fun))
+  start_seed <- get(".Random.seed", envir = .GlobalEnv)
+  stream_seed <- start_seed
+  results <- vector("list", length(items))
+  for (stream in seq_len(n_streams)) {
+    stream_seed <- parallel::nextRNGStream(stream_seed)
+    assign(".Random.seed", stream_seed, envir = .GlobalEnv)
+    # each stream handles every second item, as mclapply does
+    for (i in seq(stream, length(items), by = n_streams)) {
+      results[[i]] <- fun(items[[i]])
+    }
+  }
+  assign(".Random.seed", start_seed, envir = .GlobalEnv)
+  results
+}
+
+
+# Part 1. Simulation ---------------------------------------------------------
+
+# Exit rate of every duration class at every transition.
+# rates[s, b] is the share of class-b members at period s - 1 who were gone
+# at period s.
+class_exit_rates <- function(breaks, duration, member_id) {
+  n_classes <- length(breaks) - 1L
+  n_periods <- nrow(duration)
+  class_of <- cut(duration, breaks, labels = FALSE)
+  class_of <- matrix(pmin(n_classes, pmax(1L, as.integer(class_of))), n_periods, ncol(duration))
+  rates <- matrix(0, n_periods, n_classes)
+  for (s in 2:n_periods) {
+    left <- !(member_id[s - 1, ] %in% member_id[s, ])
+    for (b in seq_len(n_classes)) {
+      in_class <- class_of[s - 1, ] == b
+      # an empty class gets an exit rate of 0
+      rates[s, b] <- if (any(in_class)) mean(left[in_class]) else 0
+    }
+  }
+  rates
+}
+
+# Adjusted benchmark for every cohort size k = 1, ..., N.
+# Each member is followed through the classes it would pass as it ages,
+# and its chances of staying are multiplied. The result for depth k is the
+# average over the k best-ranked members.
+adjusted_benchmark <- function(rates, breaks, start, lag, start_duration) {
+  stay <- rep(1, length(start_duration))
+  class_lower <- breaks[-length(breaks)] + 1
+  for (q in 0:(lag - 1)) {
+    class_now <- pmin(length(class_lower), findInterval(start_duration + q, class_lower))
+    stay <- stay * (1 - rates[start + 1L + q, class_now])
+  }
+  cumsum(stay) / seq_along(stay)
+}
+
+# Depth-weighted summary: average over all cohort sizes, weighted by k,
+# skipping sizes at which the benchmark equals 1
+depth_weighted <- function(retention, benchmark, k) {
+  ok <- (1 - benchmark) > 1e-8
+  if (!any(ok)) return(NA)
+  sum(k[ok] * (retention[ok] - benchmark[ok]) / (1 - benchmark[ok])) / sum(k[ok])
+}
+
+# One simulated list. Returns the indicators for every lag and depth,
+# averaged over the six start periods.
+simulate_list <- function(beta, delta, lambda, gamma, N = LIST_SIZE, EXIT = EXIT_RATE) {
+  n_exits <- as.integer(round(EXIT * N))
+
+  # history, one row per period and one column per slot on the list
+  duration <- matrix(0L, N_PERIODS, N)
+  rank_hist <- matrix(0L, N_PERIODS, N)
+  member_id <- matrix(0L, N_PERIODS, N)
+
+  # the current members (the draw order matters for reproducibility)
+  permanent <- rnorm(N)
+  stability <- rnorm(N)                 # hidden stability trait u
+  transitory <- rnorm(N, 0, AR_SD)
+  tenure <- rep(1L, N)
+  ids <- seq_len(N)
+  next_id <- N + 1L
+  innovation_sd <- sqrt(1 - AR_COEF^2) * AR_SD
+
+  for (s in seq_len(N_PERIODS)) {
+    score <- permanent + lambda * log(tenure) + transitory
+    rank_now <- rank(-score, ties.method = "first")   # rank 1 = highest score
+    duration[s, ] <- tenure
+    rank_hist[s, ] <- rank_now
+    member_id[s, ] <- ids
+    if (s == N_PERIODS) break
+
+    # draw the leavers with probability proportional to these weights
+    # (weighted sampling without replacement, Efraimidis and Spirakis 2006)
+    weight <- exp(beta * (rank_now - 1) / (N - 1) + gamma * stability - delta * log(tenure))
+    leavers <- order(runif(N)^(1 / weight), decreasing = TRUE)[seq_len(n_exits)]
+
+    # everyone ages one period; newcomers take the leavers' slots
+    transitory <- AR_COEF * transitory + innovation_sd * rnorm(N)
+    tenure <- tenure + 1L
+    permanent[leavers] <- rnorm(n_exits)
+    stability[leavers] <- rnorm(n_exits)
+    transitory[leavers] <- rnorm(n_exits, 0, AR_SD)
+    tenure[leavers] <- 1L
+    ids[leavers] <- next_id:(next_id + n_exits - 1L)
+    next_id <- next_id + n_exits
+  }
+
+  rates_coarse <- class_exit_rates(CLASSES_COARSE, duration, member_id)
+  rates_fine <- class_exit_rates(CLASSES_FINE, duration, member_id)
+
+  # rows: lag x (depth-weighted, then each depth); columns as named below
+  n_rows <- length(DEPTHS) + 1L
+  totals <- matrix(0, length(LAGS) * n_rows, 7L)
+
+  for (start in START_PERIODS) {
+    by_rank <- order(rank_hist[start, ])
+    cohort <- member_id[start, by_rank]
+    start_duration <- duration[start, by_rank]
+    k <- seq_len(N)
+
+    for (j in seq_along(LAGS)) {
+      lag <- LAGS[j]
+      # members never return, so presence at start + lag means continuous presence
+      stayed <- as.numeric(cohort %in% member_id[start + lag, ])
+      retention <- cumsum(stayed) / k
+
+      random_exit <- (1 - n_exits / N)^lag
+      Pi <- (retention - random_exit) / (1 - random_exit)
+      bench_coarse <- adjusted_benchmark(rates_coarse, CLASSES_COARSE, start, lag, start_duration)
+      bench_fine <- adjusted_benchmark(rates_fine, CLASSES_FINE, start, lag, start_duration)
+      PiC5 <- (retention - bench_coarse) / (1 - bench_coarse)
+      PiC <- (retention - bench_fine) / (1 - bench_fine)
+
+      summary_row <- c(sum(k * Pi) / sum(k),
+                       depth_weighted(retention, bench_coarse, k),
+                       depth_weighted(retention, bench_fine, k),
+                       retention[N], random_exit, bench_coarse[N], bench_fine[N])
+      depth_rows <- cbind(Pi[DEPTHS], PiC5[DEPTHS], PiC[DEPTHS], retention[DEPTHS],
+                          random_exit, bench_coarse[DEPTHS], bench_fine[DEPTHS])
+      rows <- (j - 1L) * n_rows + seq_len(n_rows)
+      totals[rows, ] <- totals[rows, ] + rbind(summary_row, depth_rows)
+    }
+  }
+
+  result <- data.frame(lag = rep(LAGS, each = n_rows),
+                       depth = rep(c(0L, DEPTHS), length(LAGS)),
+                       totals / length(START_PERIODS))
+  names(result)[3:9] <- c("Pi", "PiC5", "PiC", "rho", "S", "SC5", "SC")
+  result
+}
+
+# Run every condition. Each item of the list is one condition with all its
+# replications.
+run_conditions <- function(conditions, n_reps, sensitivity = FALSE) {
+  per_condition <- run_in_two_streams(seq_len(nrow(conditions)), function(g) {
+    p <- conditions[g, ]
+    reps <- lapply(seq_len(n_reps), function(rep) {
+      out <- if (sensitivity) {
+        simulate_list(p$beta, p$delta, p$lambda, p$gamma, p$N, p$EXIT)
+      } else {
+        simulate_list(p$beta, p$delta, p$lambda, p$gamma)
+      }
+      data.frame(p, rep = rep, out, row.names = NULL)
+    })
+    do.call(rbind, reps)
+  })
+  do.call(rbind, per_condition)
+}
+
 t_start <- Sys.time()
+set.seed(SEEDS[[MODE]], kind = "L'Ecuyer-CMRG")
 
-# -------------------------------------------------------------------------------------
-# Random-number streams. The published results were produced with parallel::mclapply on
-# 2 cores, where each core receives its own L'Ecuyer-CMRG stream. mclapply cannot run in
-# parallel on Windows, so this replacement runs the same two streams one after the other.
-# It gives identical numbers on every system.
-# -------------------------------------------------------------------------------------
-mclapply <- function(X, FUN, ..., mc.cores = 2L, mc.set.seed = TRUE) {
-  cores <- min(as.integer(mc.cores), length(X)); if (cores < 2L) return(lapply(X, FUN, ...))
-  seed0 <- get(".Random.seed", envir = .GlobalEnv); st <- seed0; res <- vector("list", length(X))
-  for (i in seq_len(cores)) {
-    st <- parallel::nextRNGStream(st); assign(".Random.seed", st, envir = .GlobalEnv)
-    for (j in seq(i, length(X), by = cores)) res[[j]] <- FUN(X[[j]], ...)
-  }
-  assign(".Random.seed", seed0, envir = .GlobalEnv); res
+reps <- run_conditions(CONDITIONS, N_REPS)
+write.csv(reps, file.path(OUT_DIR, "rep.csv"), row.names = FALSE)
+
+sens <- run_conditions(SENS_CONDITIONS, N_REPS_SENS, sensitivity = TRUE)
+write.csv(sens, file.path(OUT_DIR, "sens.csv"), row.names = FALSE)
+
+cat("Simulation done:", nrow(CONDITIONS), "conditions x", N_REPS, "replications\n")
+
+
+# Part 2. Hypothesis tests and tables -----------------------------------------
+#
+# The margins and decision rules are the ones in the frozen protocol.
+# Replications with an undefined value (benchmark equal to 1) are dropped,
+# as stated in the protocol amendment of 17 October 2026.
+
+D <- read.csv(file.path(OUT_DIR, "rep.csv"))
+L5 <- D[D$lag == 5, ]              # the primary lag
+TESTED_DEPTHS <- c(10, 20, 50)     # top 5 is descriptive only (too noisy)
+
+condition_key <- function(d) paste(d$beta, d$delta, d$lambda, d$gamma)
+no_rank_effect <- function(d) d$beta == 0 & (d$delta > 0 | d$gamma > 0)
+random_exit <- function(d) d$beta == 0 & d$delta == 0 & d$gamma == 0
+
+cells <- unique(L5[c("beta", "delta", "lambda", "gamma")])
+rownames(cells) <- NULL
+
+# mean, standard error and n of one indicator in every condition at one depth
+cell_stats <- function(indicator, depth, d = L5) {
+  d <- d[d$depth == depth, ]
+  rows <- lapply(seq_len(nrow(cells)), function(i) {
+    x <- d[[indicator]][condition_key(d) == condition_key(cells[i, ])]
+    x <- x[!is.na(x)]
+    data.frame(cells[i, ], depth = depth, mean = mean(x), se = sd(x) / sqrt(length(x)), n = length(x))
+  })
+  do.call(rbind, rows)
 }
 
-# =====================================================================================
-# PART 1. SIMULATION (writes rep.csv and sens.csv)
-# Terms: Pi = relative retention; PiC = adjusted retention (10 duration classes);
-# PiC5 = adjusted retention (5 classes); "continuity" and "ten" = uninterrupted duration.
-# =====================================================================================
-# SIMULATION v5: does rank add information beyond continuity (uninterrupted duration)? Continuity-adjusted excess persistence, fixed top-k depths. (Internal variable "ten" is the uninterrupted duration.)
-# Run:  SIM_MODE=pilot|explore|confirm  SIM_OUTPUT_ROOT=<folder>  SIM_CORES=<n>  Rscript persistence_continuity_sim.R
-# Model. A ranked list of N members. Member i has a permanent component z_i ~ N(0,1) and a transitory AR(1) component w_it (coefficient PHI_W, stationary SD SD_W).
-# Score x_it = z_i + lambda * log(duration_it) + w_it. Rank 1 = highest score. r_it = (rank-1)/(N-1) in [0,1] (0 best).
-# Each transition exactly X = round(EXIT*N) members leave. They are drawn without replacement with weights exp(beta*r_it + gamma*u_i - delta*log(duration_it)),
-# where u_i ~ N(0,1) is an unobserved member frailty independent of z_i. Leavers are replaced by new members (duration 1, fresh z, u, w). A leaver never returns.
-#   beta   = effect of current rank on exit (0 = rank carries no information about exit)
-#   delta  = duration dependence of exit (exit weight falls with log duration)
-#   lambda = link between uninterrupted duration and score
-#   gamma  = unobserved persistent frailty (nuisance heterogeneity)
-# Measures. Pi = depth-weighted excess persistence against the random-exit benchmark S(h) = (1 - X/N)^h.
-#   PiC = same with the continuity-adjusted benchmark S_C: exit probabilities estimated per period within classes of uninterrupted duration (1, 2, 3-4, 5-8, 9+ periods on the list).
-SEED <- c(pilot = 1101L, explore = 7931L, confirm = 9523L); MODE <- Sys.getenv("SIM_MODE", unset = "pilot")
-ROOT <- Sys.getenv("SIM_OUTPUT_ROOT", unset = "N:/paper-simulation-persistence"); CORES <- as.integer(Sys.getenv("SIM_CORES", unset = "2"))
-REPS <- c(pilot = 20L, explore = 150L, confirm = 500L)[[MODE]]; OUT <- file.path(ROOT, paste0("continuity_", MODE)); dir.create(OUT, recursive = TRUE, showWarnings = FALSE)
-NN <- 200L; EXIT0 <- 0.10; TN <- 46L; STARTS <- c(21L, 24L, 27L, 30L, 33L, 36L); LAGS <- c(1L, 2L, 3L, 5L, 10L)
-PHI_W <- 0.7; SD_W <- 0.7; CLS <- c(0, 1, 2, 4, 8, Inf); CLF <- c(0, 1, 2, 3, 4, 6, 8, 11, 16, 24, Inf);   # coarse (5) and fine (10) classes of uninterrupted duration
- KS <- c(5L, 10L, 20L, 50L)   # fixed top-k depths; k = 0 codes the depth-weighted summary over all list positions
-GRID <- expand.grid(beta = c(0, 1, 2), delta = c(0, 0.5, 1), lambda = c(0, 0.5, 1), gamma = c(0, 1))
-if (MODE == "pilot") GRID <- GRID[c(1, 27, 28, 54), ]
-SENS <- rbind(expand.grid(N = c(50L, 800L), EXIT = c(0.05, 0.20), beta = 0, delta = 0, lambda = 0, gamma = 0), expand.grid(N = c(50L, 800L), EXIT = c(0.05, 0.20), beta = 0, delta = 1, lambda = 1, gamma = 0),
-              expand.grid(N = c(50L, 800L), EXIT = c(0.05, 0.20), beta = 1, delta = 0.5, lambda = 0.5, gamma = 1), expand.grid(N = c(50L, 800L), EXIT = c(0.05, 0.20), beta = 2, delta = 1, lambda = 1, gamma = 0))
-SENS_REPS <- c(pilot = 5L, explore = 60L, confirm = 200L)[[MODE]]
-library(parallel)
-
-one_run <- function(beta, delta, lambda, gamma, N = NN, EXIT = EXIT0) {
-  X <- as.integer(round(EXIT * N))
-  ten <- matrix(0L, TN, N); rk <- matrix(0L, TN, N); id <- matrix(0L, TN, N)      # per period and slot: uninterrupted duration, rank, member id
-  z <- rnorm(N); u <- rnorm(N); w <- rnorm(N, 0, SD_W); tn <- rep(1L, N); ids <- seq_len(N); nid <- N + 1L; a <- sqrt(1 - PHI_W^2) * SD_W
-  for (s in seq_len(TN)) {
-    x <- z + lambda * log(tn) + w; r <- rank(-x, ties.method = "first"); ten[s, ] <- tn; rk[s, ] <- r; id[s, ] <- ids
-    if (s == TN) break
-    wt <- exp(beta * (r - 1) / (N - 1) + gamma * u - delta * log(tn))
-    leave <- order(runif(N)^(1 / wt), decreasing = TRUE)[seq_len(X)]                # weighted draw without replacement (Efraimidis-Spirakis)
-    w <- PHI_W * w + a * rnorm(N); tn <- tn + 1L
-    z[leave] <- rnorm(X); u[leave] <- rnorm(X); w[leave] <- rnorm(X, 0, SD_W); tn[leave] <- 1L; ids[leave] <- nid:(nid + X - 1L); nid <- nid + X
-  }
-  Emat <- function(brk) { nb <- length(brk) - 1L; cl <- matrix(pmin(nb, pmax(1L, as.integer(cut(ten, brk, labels = FALSE)))), TN, N); E <- matrix(0, TN, nb)   # E[s, b]: exit rate at transition s-1 -> s among members of class b at s-1
-    for (s in 2:TN) { gone <- !(id[s - 1, ] %in% id[s, ]); for (b in seq_len(nb)) { m <- cl[s - 1, ] == b; E[s, b] <- if (any(m)) mean(gone[m]) else 0 } }; E }
-  bench <- function(E, brk, t, h, tt) { Si <- rep(1, N); lo <- brk[-length(brk)] + 1; for (q in 0:(h - 1)) Si <- Si * (1 - E[t + 1L + q, pmin(length(lo), findInterval(tt + q, lo))]); cumsum(Si) / seq_len(N) }
-  E1 <- Emat(CLS); E2 <- Emat(CLF)
-  nd <- length(KS) + 1L; acc <- matrix(0, length(LAGS) * nd, 7L)
-  for (t in STARTS) { o <- order(rk[t, ]); mem <- id[t, o]; tt <- ten[t, o]; k <- seq_len(N)
-    for (j in seq_along(LAGS)) { h <- LAGS[j]; ret <- as.numeric(mem %in% id[t + h, ]); rho <- cumsum(ret) / k
-      S <- (1 - X / N)^h; pik <- (rho - S) / (1 - S)
-      SC <- bench(E1, CLS, t, h, tt); SF <- bench(E2, CLF, t, h, tt)
-      wt <- function(Sx) { ok <- (1 - Sx) > 1e-8; if (any(ok)) sum(k[ok] * (rho[ok] - Sx[ok]) / (1 - Sx[ok])) / sum(k[ok]) else NA }
-      pic <- (rho - SC) / (1 - SC); pif <- (rho - SF) / (1 - SF)
-      acc[(j - 1L) * nd + seq_len(nd), ] <- acc[(j - 1L) * nd + seq_len(nd), ] + rbind(c(sum(k * pik) / sum(k), wt(SC), wt(SF), rho[N], S, SC[N], SF[N]), cbind(pik[KS], pic[KS], pif[KS], rho[KS], S, SC[KS], SF[KS]))
-    } }
-  out <- data.frame(lag = rep(LAGS, each = nd), depth = rep(c(0L, KS), length(LAGS)), acc / length(STARTS)); names(out)[3:9] <- c("Pi", "PiC5", "PiC", "rho", "S", "SC5", "SC")   # PiC5: 5 coarse classes; PiC: 10 fine classes (primary)
-  out
+# the same for several depths, keeping only the conditions selected
+selected_stats <- function(indicator, depths, keep) {
+  do.call(rbind, lapply(depths, function(depth) {
+    s <- cell_stats(indicator, depth)
+    s[keep(s), ]
+  }))
 }
-set.seed(SEED[[MODE]], kind = "L'Ecuyer-CMRG")
-t0 <- Sys.time()
-rows <- mclapply(seq_len(nrow(GRID)), function(g) { p <- GRID[g, ]
-  do.call(rbind, lapply(seq_len(REPS), function(rep) { m <- one_run(p$beta, p$delta, p$lambda, p$gamma)
-    data.frame(p, rep = rep, m, row.names = NULL) })) }, mc.cores = CORES, mc.set.seed = TRUE)
-D <- do.call(rbind, rows); write.csv(D, file.path(OUT, "rep.csv"), row.names = FALSE)
-rows2 <- mclapply(seq_len(nrow(SENS)), function(g) { p <- SENS[g, ]
-  do.call(rbind, lapply(seq_len(SENS_REPS), function(rep) { m <- one_run(p$beta, p$delta, p$lambda, p$gamma, p$N, p$EXIT)
-    data.frame(p, rep = rep, m, row.names = NULL) })) }, mc.cores = CORES, mc.set.seed = TRUE)
-write.csv(do.call(rbind, rows2), file.path(OUT, "sens.csv"), row.names = FALSE)
-cat(MODE, ": ", nrow(GRID), "cells x", REPS, "reps in", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "min\n")
 
-# =====================================================================================
-# PART 2. HYPOTHESIS TESTS AND TABLES (writes tables/*.csv)
-# =====================================================================================
-# TABLES v5 (continuity study). Reads <root>/continuity_<MODE>/rep.csv and sens.csv; writes tables/*.csv. Base R only.
-# AMENDMENT 2026-10-17 (after the confirmatory run, before any table was read): replications with an undefined value (benchmark equal to 1 in a start period) are dropped with na.rm; see docs/PROTOCOL_continuity_v5.md section 6.
-# Measures: Pi (random-exit benchmark), PiC (continuity-adjusted, 10 classes of uninterrupted duration; primary), PiC5 (5 coarse classes).
-# depth 0 = depth-weighted summary over all list positions; depth 5, 10, 20, 50 = fixed top-k cohorts.
-MODE <- Sys.getenv("SIM_MODE", unset = "confirm"); ROOT <- Sys.getenv("SIM_OUTPUT_ROOT", unset = "N:/paper-simulation-persistence")
-OUT <- file.path(ROOT, paste0("continuity_", MODE)); TAB <- file.path(OUT, "tables"); dir.create(TAB, showWarnings = FALSE)
-D <- read.csv(file.path(OUT, "rep.csv")); L5 <- D[D$lag == 5, ]; key <- function(d) paste(d$beta, d$delta, d$lambda, d$gamma)
-FIX <- c(10, 20, 50)                                                                     # fixed depths with hypothesis tests; k = 5 is descriptive (cohort of five members, noisy)
-M1 <- 0.02; M2 <- 0.04; M3 <- 0.05; M4 <- 0.03; M5 <- 0.08; M6W <- 0.03; M6F <- 0.05; M8 <- 0.03; M9 <- 0.02; M10 <- 0.05; M11 <- 0.06   # margins fixed in docs/PROTOCOL_continuity_v5.md
-cells <- unique(L5[c("beta", "delta", "lambda", "gamma")]); rownames(cells) <- NULL
-cellstat <- function(v, dp, d = L5) { d <- d[d$depth == dp, ]; do.call(rbind, lapply(seq_len(nrow(cells)), function(i) { x <- d[[v]][key(d) == key(cells[i, ])]
-  x <- x[!is.na(x)]; data.frame(cells[i, ], depth = dp, mean = mean(x), se = sd(x) / sqrt(length(x)), n = length(x)) })) }
-pone <- function(m, se, n, margin, dir) pt((if (dir == "gt") (m - margin) else (margin - m)) / se, n - 1)
-iut_gt <- function(cs, margin) max(1 - pone(cs$mean, cs$se, cs$n, margin, "gt"))
-iut_eq <- function(cs, margin) max(pmax(1 - pone(cs$mean, cs$se, cs$n, -margin, "gt"), 1 - pone(cs$mean, cs$se, cs$n, margin, "lt")))
-allcells <- do.call(rbind, lapply(c(0, 5, 10, 20, 50), function(dp) { a <- cellstat("Pi", dp); b <- cellstat("PiC", dp); c5 <- cellstat("PiC5", dp)
-  merge(merge(a, b, by = c("beta", "delta", "lambda", "gamma", "depth"), suffixes = c("_Pi", "_PiC")), setNames(c5, c(names(c5)[1:5], "mean_PiC5", "se_PiC5", "n_PiC5")), by = c("beta", "delta", "lambda", "gamma", "depth")) }))
-write.csv(allcells, file.path(TAB, "cells_lag5.csv"), row.names = FALSE)
-sel0 <- function(d) d$beta == 0 & d$delta == 0 & d$gamma == 0; h2f <- function(d) d$beta == 0 & (d$delta > 0 | d$gamma > 0)
-cs <- function(v, dps, sel) do.call(rbind, lapply(dps, function(dp) { a <- cellstat(v, dp); a[sel(a), ] }))
-H <- list(); add <- function(id, cells, est, worst, crit, p) H[[length(H) + 1]] <<- data.frame(id = id, cells = cells, est = est, worst = worst, criterion = crit, p = p)
-# H1 Propositions 1 and 2 under random exit, depth-weighted
-a <- cs("Pi", 0, sel0); b <- cs("PiC", 0, sel0); add("H1", nrow(a), max(abs(c(a$mean, b$mean))), max(abs(c(a$mean, b$mean)) + 1.645 * c(a$se, b$se)), "90% intervals of both measures within +/-0.02", max(iut_eq(a, M1), iut_eq(b, M1)))
-# H2 the same at fixed depths
-a <- cs("Pi", FIX, sel0); b <- cs("PiC", FIX, sel0); add("H2", nrow(a) + nrow(b), max(abs(c(a$mean, b$mean))), max(abs(c(a$mean, b$mean)) + 1.645 * c(a$se, b$se)), "90% intervals within +/-0.04 at k = 10, 20, 50", max(iut_eq(a, M2), iut_eq(b, M2)))
-# H3 false persistence in Pi (beta = 0, delta > 0 or gamma > 0) at depth 0, 10, 20, 50
-a <- cs("Pi", c(0, FIX), h2f); add("H3", nrow(a), min(a$mean), min(a$mean - 1.645 * a$se), "Pi above 0.05 in every cell and depth", iut_gt(a, M3))
-# H4 adjustment, depth-weighted
-a <- cs("PiC", 0, h2f); add("H4", nrow(a), max(abs(a$mean)), max(abs(a$mean) + 1.645 * a$se), "90% interval of PiC within +/-0.03", iut_eq(a, M4))
-# H5 adjustment at fixed depths
-a <- cs("PiC", FIX, h2f); add("H5", nrow(a), max(abs(a$mean)), max(abs(a$mean) + 1.645 * a$se), "90% interval of PiC within +/-0.08 at k = 10, 20, 50", iut_eq(a, M5))
-# H6 detection (beta > 0)
-a <- cs("PiC", 0, function(d) d$beta > 0); b <- cs("PiC", FIX, function(d) d$beta > 0)
-add("H6", nrow(a) + nrow(b), min(c(a$mean, b$mean)), min(c(a$mean - 1.645 * a$se, b$mean - 1.645 * b$se)), "PiC above 0.03 (depth-weighted) and 0.05 (k = 10, 20, 50) in every cell", max(iut_gt(a, M6W), iut_gt(b, M6F)))
-# H7 dose response: PiC rises from beta 0 to 1 and from 1 to 2 within every (delta, lambda, gamma), at depth 0, 10, 20, 50
-combos <- unique(L5[c("delta", "lambda", "gamma")]); pv <- c(); es <- c()
-for (dp in c(0, FIX)) for (i in seq_len(nrow(combos))) for (bb in 0:1) { f <- function(be) L5$PiC[L5$depth == dp & L5$beta == be & L5$delta == combos$delta[i] & L5$lambda == combos$lambda[i] & L5$gamma == combos$gamma[i]]
-  y <- f(c(0, 1)[bb + 1]); x <- f(c(1, 2)[bb + 1]); y <- y[!is.na(y)]; x <- x[!is.na(x)]; d <- mean(x) - mean(y); se <- sqrt(var(x) / length(x) + var(y) / length(y)); es <- c(es, d); pv <- c(pv, 1 - pt(d / se, length(x) - 1)) }
-add("H7", length(es), min(es), NA, "PiC rises with beta in every step and depth", max(pv))
-# H8 granularity: coarse classes leave more false persistence than fine classes at k = 20 (beta = 0, delta > 0, lambda > 0)
-w <- L5[L5$depth == 20 & L5$beta == 0 & L5$delta > 0 & L5$lambda > 0, ]; w$d <- w$PiC5 - w$PiC
-cc <- do.call(rbind, lapply(split(w, key(w)), function(z) { d <- z$d[!is.na(z$d)]; data.frame(mean = mean(d), se = sd(d) / sqrt(length(d)), n = length(d)) }))
-add("H8", nrow(cc), min(cc$mean), min(cc$mean - 1.645 * cc$se), "PiC5 - PiC above 0.03 at k = 20 in every cell", iut_gt(cc, M8))
-# H9 depth profile: rank information is larger in smaller cohorts, PiC(10) - PiC(50) above 0.02, mean within beta = 1 and beta = 2
-w <- merge(L5[L5$depth == 10 & L5$beta > 0, c("beta", "delta", "lambda", "gamma", "rep", "PiC")], L5[L5$depth == 50 & L5$beta > 0, c("beta", "delta", "lambda", "gamma", "rep", "PiC")], by = c("beta", "delta", "lambda", "gamma", "rep"), suffixes = c("10", "50")); w$d <- w$PiC10 - w$PiC50
-cc <- do.call(rbind, lapply(split(w, w$beta), function(z) { d <- z$d[!is.na(z$d)]; data.frame(mean = mean(d), se = sd(d) / sqrt(length(d)), n = length(d)) }))
-add("H9", nrow(cc), min(cc$mean), min(cc$mean - 1.645 * cc$se), "PiC(10) - PiC(50) above 0.02, mean at each beta level", iut_gt(cc, M9))
-# H10 lag: Pi(5) - Pi(1) above 0.05 in the H3 cells, depth-weighted
-w <- merge(D[D$lag == 5 & D$depth == 0, c("beta", "delta", "lambda", "gamma", "rep", "Pi")], D[D$lag == 1 & D$depth == 0, c("beta", "delta", "lambda", "gamma", "rep", "Pi")], by = c("beta", "delta", "lambda", "gamma", "rep"), suffixes = c("5", "1"))
-w$d <- w$Pi5 - w$Pi1; w <- w[h2f(w), ]; cc <- do.call(rbind, lapply(split(w, key(w)), function(z) { d <- z$d[!is.na(z$d)]; data.frame(mean = mean(d), se = sd(d) / sqrt(length(d)), n = length(d)) }))
-add("H10", nrow(cc), min(cc$mean), min(cc$mean - 1.645 * cc$se), "Pi(5) - Pi(1) above 0.05 in every cell", iut_gt(cc, M10))
-# H11 cost of adjustment: beta > 0 with delta = lambda = gamma = 0, |Pi - PiC| within 0.06, depth-weighted
-a <- L5[L5$depth == 0 & L5$beta > 0 & L5$delta == 0 & L5$lambda == 0 & L5$gamma == 0, ]; a$d <- a$Pi - a$PiC
-cc <- do.call(rbind, lapply(split(a, a$beta), function(z) { d <- z$d[!is.na(z$d)]; data.frame(mean = mean(d), se = sd(d) / sqrt(length(d)), n = length(d)) }))
-add("H11", nrow(cc), max(abs(cc$mean)), max(abs(cc$mean) + 1.645 * cc$se), "90% interval of Pi - PiC within +/-0.06", iut_eq(cc, M11))
-Ht <- do.call(rbind, H); Ht$p_holm <- p.adjust(Ht$p, "holm"); Ht$decision <- ifelse(Ht$p_holm < 0.05, ifelse(grepl("within", Ht$criterion), "Equivalent", "Supported"), "Not supported")
-write.csv(Ht, file.path(TAB, "hypotheses.csv"), row.names = FALSE); print(Ht, digits = 3)
-# canonical scenarios, all lags and depths
-CAN <- data.frame(label = c("Random exit", "Duration-dependent exit", "Frailty only", "Continuity link and duration-dependent exit", "Rank effect", "Rank effect, continuity channels", "Strong rank effect", "Strong rank effect, continuity channels"),
-  beta = c(0, 0, 0, 0, 1, 1, 2, 2), delta = c(0, 1, 0, 1, 0, 1, 0, 1), lambda = c(0, 0, 0, 1, 0, 1, 0, 1), gamma = c(0, 0, 1, 0, 0, 0, 0, 0))
-mse <- function(x) { x <- x[!is.na(x)]; c(mean(x), sd(x) / sqrt(length(x))) }
-can <- do.call(rbind, lapply(seq_len(nrow(CAN)), function(i) { d <- D[key(D) == key(CAN[i, ]), ]
-  do.call(rbind, lapply(split(d, list(d$lag, d$depth)), function(z) { p <- mse(z$Pi); q <- mse(z$PiC); r <- mse(z$PiC5)
-    data.frame(CAN[i, ], lag = z$lag[1], depth = z$depth[1], Pi = p[1], Pi_se = p[2], PiC = q[1], PiC_se = q[2], PiC5 = r[1], PiC5_se = r[2], rho = mean(z$rho), S = mean(z$S), SC = mean(z$SC)) })) }))
-rownames(can) <- NULL; write.csv(can, file.path(TAB, "canonical_by_lag.csv"), row.names = FALSE)
-if (file.exists(file.path(OUT, "sens.csv"))) { S <- read.csv(file.path(OUT, "sens.csv")); S <- S[S$lag == 5, ]
-  sn <- aggregate(cbind(Pi, PiC, PiC5) ~ N + EXIT + beta + delta + lambda + gamma + depth, S, mean, na.action = na.pass); write.csv(sn, file.path(TAB, "sensitivity_lag5.csv"), row.names = FALSE) }
-cat("Tables written to", TAB, "\n")
+# mean, standard error and n of a difference, by group
+group_stats <- function(d, groups) {
+  do.call(rbind, lapply(split(d, groups), function(g) {
+    x <- g$d[!is.na(g$d)]
+    data.frame(mean = mean(x), se = sd(x) / sqrt(length(x)), n = length(x))
+  }))
+}
 
-# =====================================================================================
-# PART 3. FIGURES (writes figures/*.png)
-# =====================================================================================
-# FIGURES v5 (PNG only; separate from the simulation). Reads tables/canonical_by_lag.csv written by make_tables_continuity.R.
-MODE <- Sys.getenv("SIM_MODE", unset = "confirm"); ROOT <- Sys.getenv("SIM_OUTPUT_ROOT", unset = "N:/paper-simulation-persistence")
-OUT_DIR <- file.path(ROOT, paste0("continuity_", MODE)); FIG_DIR <- file.path(OUT_DIR, "figures"); dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
-can <- read.csv(file.path(OUT_DIR, "tables", "canonical_by_lag.csv")); colP <- "#b5532a"; colT <- "#1f6f78"; colG <- "#b8932f"
-lab <- c("Random exit" = "Random exit", "Duration-dependent exit" = "Duration-dependent\nexit", "Frailty only" = "Hidden stability",
-         "Continuity link and duration-dependent exit" = "Duration-dependent exit\nand duration-rank link", "Rank effect" = "Rank effect",
-         "Rank effect, continuity channels" = "Rank effect and\nduration channels")   # internal scenario names (left) -> labels in the paper (right)
-# Figure 2: Pi and PiC at lag 5 in six scenarios, depth-weighted and top 10, 20, 50
-c5 <- can[can$lag == 5, ]; labs <- names(lab); lab2 <- c("Random exit","Duration-dependent\nexit","Hidden stability","Duration-dependent\nexit and duration-\nrank link","Rank effect","Rank effect and\nduration channels"); names(lab2) <- labs; n <- length(labs); y <- rev(seq_len(n)); dps <- c(0, 10, 20, 50); ttl <- c("Depth-weighted", "Top 10", "Top 20", "Top 50")
-png(file.path(FIG_DIR, "Fig_scenarios.png"), width = 5200, height = 3700, res = 1000); layout(rbind(1:4, c(5, 5, 5, 5)), widths = c(2.75, 1, 1, 1), heights = c(6.4, 1.3))
-for (j in seq_along(dps)) { d <- c5[c5$depth == dps[j], ]; d <- d[match(labs, d$label), ]
+# One-sided t tests against a margin. With several conditions, a claim holds
+# only if it holds in every condition, so its p-value is the largest one
+# (intersection-union test).
+p_one_sided <- function(m, se, n, margin, direction) {
+  t_value <- if (direction == "above") (m - margin) / se else (margin - m) / se
+  pt(t_value, n - 1)
+}
+p_above <- function(s, margin) max(1 - p_one_sided(s$mean, s$se, s$n, margin, "above"))
+p_within <- function(s, margin) {
+  max(pmax(1 - p_one_sided(s$mean, s$se, s$n, -margin, "above"),
+           1 - p_one_sided(s$mean, s$se, s$n, margin, "below")))
+}
+
+# Table of all conditions at lag 5
+all_cells <- do.call(rbind, lapply(c(0, 5, 10, 20, 50), function(depth) {
+  a <- cell_stats("Pi", depth)
+  b <- cell_stats("PiC", depth)
+  c5 <- cell_stats("PiC5", depth)
+  names(c5)[6:8] <- c("mean_PiC5", "se_PiC5", "n_PiC5")
+  by_cols <- c("beta", "delta", "lambda", "gamma", "depth")
+  merge(merge(a, b, by = by_cols, suffixes = c("_Pi", "_PiC")), c5, by = by_cols)
+}))
+write.csv(all_cells, file.path(TAB_DIR, "cells_lag5.csv"), row.names = FALSE)
+
+# The hypotheses carry their protocol numbers (H1-H11). The paper lists the
+# same hypotheses in a different order.
+results <- list()
+add_result <- function(id, n_cells, estimate, worst, criterion, p) {
+  results[[length(results) + 1]] <<- data.frame(id = id, cells = n_cells, est = estimate,
+                                                worst = worst, criterion = criterion, p = p)
+}
+
+# H1: both indicators near zero under random exit (depth-weighted)
+a <- selected_stats("Pi", 0, random_exit)
+b <- selected_stats("PiC", 0, random_exit)
+add_result("H1", nrow(a), max(abs(c(a$mean, b$mean))),
+           max(abs(c(a$mean, b$mean)) + 1.645 * c(a$se, b$se)),
+           "90% intervals of both measures within +/-0.02",
+           max(p_within(a, 0.02), p_within(b, 0.02)))
+
+# H2: the same at the top 10, 20, 50
+a <- selected_stats("Pi", TESTED_DEPTHS, random_exit)
+b <- selected_stats("PiC", TESTED_DEPTHS, random_exit)
+add_result("H2", nrow(a) + nrow(b), max(abs(c(a$mean, b$mean))),
+           max(abs(c(a$mean, b$mean)) + 1.645 * c(a$se, b$se)),
+           "90% intervals within +/-0.04 at k = 10, 20, 50",
+           max(p_within(a, 0.04), p_within(b, 0.04)))
+
+# H3: false retention in Pi when rank has no effect
+a <- selected_stats("Pi", c(0, TESTED_DEPTHS), no_rank_effect)
+add_result("H3", nrow(a), min(a$mean), min(a$mean - 1.645 * a$se),
+           "Pi above 0.05 in every cell and depth", p_above(a, 0.05))
+
+# H4: adjusted retention near zero in the same conditions (depth-weighted)
+a <- selected_stats("PiC", 0, no_rank_effect)
+add_result("H4", nrow(a), max(abs(a$mean)), max(abs(a$mean) + 1.645 * a$se),
+           "90% interval of PiC within +/-0.03", p_within(a, 0.03))
+
+# H5: the same at the top 10, 20, 50
+a <- selected_stats("PiC", TESTED_DEPTHS, no_rank_effect)
+add_result("H5", nrow(a), max(abs(a$mean)), max(abs(a$mean) + 1.645 * a$se),
+           "90% interval of PiC within +/-0.08 at k = 10, 20, 50", p_within(a, 0.08))
+
+# H6: adjusted retention detects a true rank effect
+has_rank_effect <- function(d) d$beta > 0
+a <- selected_stats("PiC", 0, has_rank_effect)
+b <- selected_stats("PiC", TESTED_DEPTHS, has_rank_effect)
+add_result("H6", nrow(a) + nrow(b), min(c(a$mean, b$mean)),
+           min(c(a$mean - 1.645 * a$se, b$mean - 1.645 * b$se)),
+           "PiC above 0.03 (depth-weighted) and 0.05 (k = 10, 20, 50) in every cell",
+           max(p_above(a, 0.03), p_above(b, 0.05)))
+
+# H7: adjusted retention rises from beta 0 to 1 and from 1 to 2, within
+# every combination of the other factors
+others <- unique(L5[c("delta", "lambda", "gamma")])
+steps <- c()
+p_steps <- c()
+for (depth in c(0, TESTED_DEPTHS)) {
+  for (i in seq_len(nrow(others))) {
+    for (step in 0:1) {
+      pick <- function(b) {
+        L5$PiC[L5$depth == depth & L5$beta == b & L5$delta == others$delta[i] &
+                 L5$lambda == others$lambda[i] & L5$gamma == others$gamma[i]]
+      }
+      lower <- pick(c(0, 1)[step + 1])
+      upper <- pick(c(1, 2)[step + 1])
+      lower <- lower[!is.na(lower)]
+      upper <- upper[!is.na(upper)]
+      diff <- mean(upper) - mean(lower)
+      se <- sqrt(var(upper) / length(upper) + var(lower) / length(lower))
+      steps <- c(steps, diff)
+      p_steps <- c(p_steps, 1 - pt(diff / se, length(upper) - 1))
+    }
+  }
+}
+add_result("H7", length(steps), min(steps), NA, "PiC rises with beta in every step and depth", max(p_steps))
+
+# H8: coarse classes leave more false retention than fine classes (top 20)
+w <- L5[L5$depth == 20 & L5$beta == 0 & L5$delta > 0 & L5$lambda > 0, ]
+w$d <- w$PiC5 - w$PiC
+g <- group_stats(w, condition_key(w))
+add_result("H8", nrow(g), min(g$mean), min(g$mean - 1.645 * g$se),
+           "PiC5 - PiC above 0.03 at k = 20 in every cell", p_above(g, 0.03))
+
+# H9: adjusted retention is larger in the top 10 than in the top 50
+id_cols <- c("beta", "delta", "lambda", "gamma", "rep")
+top10 <- L5[L5$depth == 10 & L5$beta > 0, c(id_cols, "PiC")]
+top50 <- L5[L5$depth == 50 & L5$beta > 0, c(id_cols, "PiC")]
+w <- merge(top10, top50, by = id_cols, suffixes = c("10", "50"))
+w$d <- w$PiC10 - w$PiC50
+g <- group_stats(w, w$beta)
+add_result("H9", nrow(g), min(g$mean), min(g$mean - 1.645 * g$se),
+           "PiC(10) - PiC(50) above 0.02, mean at each beta level", p_above(g, 0.02))
+
+# H10: false retention grows from lag 1 to lag 5 (depth-weighted)
+lag5 <- D[D$lag == 5 & D$depth == 0, c(id_cols, "Pi")]
+lag1 <- D[D$lag == 1 & D$depth == 0, c(id_cols, "Pi")]
+w <- merge(lag5, lag1, by = id_cols, suffixes = c("5", "1"))
+w$d <- w$Pi5 - w$Pi1
+w <- w[no_rank_effect(w), ]
+g <- group_stats(w, condition_key(w))
+add_result("H10", nrow(g), min(g$mean), min(g$mean - 1.645 * g$se),
+           "Pi(5) - Pi(1) above 0.05 in every cell", p_above(g, 0.05))
+
+# H11: with a rank effect and no duration or stability effects, the two
+# indicators nearly agree (depth-weighted)
+a <- L5[L5$depth == 0 & L5$beta > 0 & L5$delta == 0 & L5$lambda == 0 & L5$gamma == 0, ]
+a$d <- a$Pi - a$PiC
+g <- group_stats(a, a$beta)
+add_result("H11", nrow(g), max(abs(g$mean)), max(abs(g$mean) + 1.645 * g$se),
+           "90% interval of Pi - PiC within +/-0.06", p_within(g, 0.06))
+
+hyp <- do.call(rbind, results)
+hyp$p_holm <- p.adjust(hyp$p, "holm")
+hyp$decision <- ifelse(hyp$p_holm < 0.05,
+                       ifelse(grepl("within", hyp$criterion), "Equivalent", "Supported"),
+                       "Not supported")
+write.csv(hyp, file.path(TAB_DIR, "hypotheses.csv"), row.names = FALSE)
+print(hyp, digits = 3)
+
+# Scenario table used by the figures (all lags and depths)
+SCENARIOS <- data.frame(
+  label = c("Random exit", "Duration-dependent exit", "Frailty only",
+            "Continuity link and duration-dependent exit", "Rank effect",
+            "Rank effect, continuity channels", "Strong rank effect",
+            "Strong rank effect, continuity channels"),
+  beta   = c(0, 0, 0, 0, 1, 1, 2, 2),
+  delta  = c(0, 1, 0, 1, 0, 1, 0, 1),
+  lambda = c(0, 0, 0, 1, 0, 1, 0, 1),
+  gamma  = c(0, 0, 1, 0, 0, 0, 0, 0)
+)
+mean_se <- function(x) {
+  x <- x[!is.na(x)]
+  c(mean(x), sd(x) / sqrt(length(x)))
+}
+scenario_rows <- lapply(seq_len(nrow(SCENARIOS)), function(i) {
+  d <- D[condition_key(D) == condition_key(SCENARIOS[i, ]), ]
+  do.call(rbind, lapply(split(d, list(d$lag, d$depth)), function(z) {
+    pi <- mean_se(z$Pi)
+    pic <- mean_se(z$PiC)
+    pic5 <- mean_se(z$PiC5)
+    data.frame(SCENARIOS[i, ], lag = z$lag[1], depth = z$depth[1],
+               Pi = pi[1], Pi_se = pi[2], PiC = pic[1], PiC_se = pic[2],
+               PiC5 = pic5[1], PiC5_se = pic5[2],
+               rho = mean(z$rho), S = mean(z$S), SC = mean(z$SC))
+  }))
+})
+scen <- do.call(rbind, scenario_rows)
+rownames(scen) <- NULL
+write.csv(scen, file.path(TAB_DIR, "canonical_by_lag.csv"), row.names = FALSE)
+
+# Sensitivity table (lag 5)
+S <- read.csv(file.path(OUT_DIR, "sens.csv"))
+S <- S[S$lag == 5, ]
+sens_table <- aggregate(cbind(Pi, PiC, PiC5) ~ N + EXIT + beta + delta + lambda + gamma + depth,
+                        S, mean, na.action = na.pass)
+write.csv(sens_table, file.path(TAB_DIR, "sensitivity_lag5.csv"), row.names = FALSE)
+cat("Tables written to", TAB_DIR, "\n")
+
+
+# Part 3. Figures --------------------------------------------------------------
+
+COL_REL <- "#b5532a"      # relative retention
+COL_ADJ <- "#1f6f78"      # adjusted retention, 10 classes
+COL_COARSE <- "#b8932f"   # adjusted retention, 5 classes
+
+# Internal scenario names (left) and the names used in the paper (right)
+PAPER_NAME <- c(
+  "Random exit" = "Random exit",
+  "Duration-dependent exit" = "Duration-dependent\nexit",
+  "Frailty only" = "Hidden stability",
+  "Continuity link and duration-dependent exit" = "Duration-dependent exit\nand duration-rank link",
+  "Rank effect" = "Rank effect",
+  "Rank effect, continuity channels" = "Rank effect and\nduration channels"
+)
+
+# Figure 2: six scenarios at lag 5, one panel per depth
+fig_scen <- scen[scen$lag == 5, ]
+scen_names <- names(PAPER_NAME)
+axis_names <- PAPER_NAME
+axis_names[["Continuity link and duration-dependent exit"]] <- "Duration-dependent\nexit and duration-\nrank link"
+y <- rev(seq_along(scen_names))
+panel_depths <- c(0, 10, 20, 50)
+panel_titles <- c("Depth-weighted", "Top 10", "Top 20", "Top 50")
+
+png(file.path(FIG_DIR, "Fig_scenarios.png"), width = 5200, height = 3700, res = 1000)
+layout(rbind(1:4, c(5, 5, 5, 5)), widths = c(2.75, 1, 1, 1), heights = c(6.4, 1.3))
+for (j in seq_along(panel_depths)) {
+  d <- fig_scen[fig_scen$depth == panel_depths[j], ]
+  d <- d[match(scen_names, d$label), ]
   par(mar = c(5.6, if (j == 1) 9.6 else 0.5, 2.4, 0.5), mgp = c(3.4, 0.7, 0))
-  plot(NA, xlim = c(-0.05, 1), ylim = c(0.5, n + 0.5), yaxt = "n", xlab = "Relative\nretention", ylab = "", main = ttl[j], cex.main = 1.05, cex.lab = 1, cex.axis = 0.95)
-  abline(v = 0, col = "grey50"); abline(h = y, col = "grey90"); if (j == 1) axis(2, y, lab2[labs], las = 1, cex.axis = 0.95, tick = FALSE)
-  points(d$Pi, y + 0.17, pch = 17, col = colP, cex = 0.9); points(d$PiC, y - 0.17, pch = 16, col = colT, cex = 0.9) }
-par(mar = c(0, 0, 0, 0)); plot.new(); legend("center", c("Relative retention (random-exit benchmark)", "Adjusted retention"), pch = c(17, 16), col = c(colP, colT), ncol = 1, bty = "n", cex = 1.05, pt.cex = 0.95); dev.off()
-# Figure 3: lag profiles in four scenarios, top 20 cohort
-sc <- c("Duration-dependent exit", "Frailty only", "Rank effect", "Rank effect, continuity channels")
-png(file.path(FIG_DIR, "Fig_lag_profiles.png"), width = 6400, height = 4900, res = 1320); layout(matrix(c(1, 2, 3, 4, 5, 5), 3, 2, byrow = TRUE), heights = c(6, 6, 1.2)); par(mar = c(3.3, 3.9, 3.7, 1.0), mgp = c(2.1, 0.7, 0))
-for (s in sc) { d <- can[can$label == s & can$depth == 20, ]; d <- d[order(d$lag), ]; plot(NA, xlim = c(1, 10), ylim = c(-0.05, 1), xlab = "Lag (periods)", ylab = "Relative retention", main = lab[[s]], cex.main = 1.0, cex.lab = 1.0, cex.axis = 1.0)
-  abline(h = 0, col = "grey50", lwd = 1); lines(d$lag, d$Pi, col = colP, lwd = 0.55, lty = 2); points(d$lag, d$Pi, pch = 17, col = colP, cex = 0.8); lines(d$lag, d$PiC, col = colT, lwd = 0.55); points(d$lag, d$PiC, pch = 16, col = colT, cex = 0.8) }
-par(mar = c(0, 0, 0, 0)); plot.new(); legend("center", c("Relative retention", "Adjusted retention"), pch = c(17, 16), lty = c(2, 1), lwd = 0.55, col = c(colP, colT), ncol = 2, bty = "n", cex = 0.95, pt.cex = 1.1, seg.len = 2.5); dev.off()
-# Figure 4: profile over fixed depth k at lag 5, with 5 coarse and 10 fine classes (series drawn slightly apart)
-sc4 <- c("Duration-dependent exit", "Continuity link and duration-dependent exit", "Rank effect", "Rank effect, continuity channels"); kk <- c(5, 10, 20, 50); off <- c(0.92, 1, 1.08)   # small horizontal offsets so equal values stay visible
-png(file.path(FIG_DIR, "Fig_depth_profiles.png"), width = 4800, height = 4700, res = 880); layout(matrix(c(1, 2, 3, 4, 5, 5), 3, 2, byrow = TRUE), heights = c(6.4, 6.4, 1.2)); par(mar = c(4.2, 4.4, 2.8, 0.5), mgp = c(2.6, 0.8, 0))
-for (s in sc4) { d <- can[can$label == s & can$lag == 5 & can$depth %in% kk, ]; d <- d[order(d$depth), ]; plot(NA, xlim = c(4.4, 56), ylim = c(-0.05, 1), log = "x", xaxt = "n", xlab = "Top-k cohort (k)", ylab = "Relative retention", main = lab[[s]], cex.main = 1.0, cex.lab = 1.0, cex.axis = 1.0)
-  axis(1, kk, cex.axis = 1.0); abline(h = 0, col = "grey50", lwd = 1)
-  lines(d$depth * off[1], d$Pi, col = colP, lwd = 0.8, lty = 2); points(d$depth * off[1], d$Pi, pch = 17, col = colP, cex = 0.85)
-  lines(d$depth * off[2], d$PiC5, col = colG, lwd = 0.8, lty = 3); points(d$depth * off[2], d$PiC5, pch = 15, col = colG, cex = 0.85)
-  lines(d$depth * off[3], d$PiC, col = colT, lwd = 0.8); points(d$depth * off[3], d$PiC, pch = 16, col = colT, cex = 0.85) }
-par(mar = c(0, 0, 0, 0)); plot.new(); legend("center", c("Relative retention", "Adjusted, 5 classes", "Adjusted, 10 classes"), pch = c(17, 15, 16), lty = c(2, 3, 1), lwd = 0.8, col = c(colP, colG, colT), ncol = 3, bty = "n", cex = 0.95, pt.cex = 1.4, seg.len = 2.5); dev.off()
+  plot(NA, xlim = c(-0.05, 1), ylim = c(0.5, length(y) + 0.5), yaxt = "n",
+       xlab = "Relative\nretention", ylab = "", main = panel_titles[j],
+       cex.main = 1.05, cex.lab = 1, cex.axis = 0.95)
+  abline(v = 0, col = "grey50")
+  abline(h = y, col = "grey90")
+  if (j == 1) axis(2, y, axis_names[scen_names], las = 1, cex.axis = 0.95, tick = FALSE)
+  points(d$Pi, y + 0.17, pch = 17, col = COL_REL, cex = 0.9)
+  points(d$PiC, y - 0.17, pch = 16, col = COL_ADJ, cex = 0.9)
+}
+par(mar = c(0, 0, 0, 0))
+plot.new()
+legend("center", c("Relative retention (random-exit benchmark)", "Adjusted retention"),
+       pch = c(17, 16), col = c(COL_REL, COL_ADJ), ncol = 1, bty = "n", cex = 1.05, pt.cex = 0.95)
+dev.off()
+
+# Figure 3: retention by lag in four scenarios, top 20
+lag_scenarios <- c("Duration-dependent exit", "Frailty only", "Rank effect", "Rank effect, continuity channels")
+
+png(file.path(FIG_DIR, "Fig_lag_profiles.png"), width = 6400, height = 4900, res = 1320)
+layout(matrix(c(1, 2, 3, 4, 5, 5), 3, 2, byrow = TRUE), heights = c(6, 6, 1.2))
+par(mar = c(3.3, 3.9, 3.7, 1.0), mgp = c(2.1, 0.7, 0))
+for (s in lag_scenarios) {
+  d <- scen[scen$label == s & scen$depth == 20, ]
+  d <- d[order(d$lag), ]
+  plot(NA, xlim = c(1, 10), ylim = c(-0.05, 1), xlab = "Lag (periods)", ylab = "Relative retention",
+       main = PAPER_NAME[[s]], cex.main = 1.0, cex.lab = 1.0, cex.axis = 1.0)
+  abline(h = 0, col = "grey50", lwd = 1)
+  lines(d$lag, d$Pi, col = COL_REL, lwd = 0.55, lty = 2)
+  points(d$lag, d$Pi, pch = 17, col = COL_REL, cex = 0.8)
+  lines(d$lag, d$PiC, col = COL_ADJ, lwd = 0.55)
+  points(d$lag, d$PiC, pch = 16, col = COL_ADJ, cex = 0.8)
+}
+par(mar = c(0, 0, 0, 0))
+plot.new()
+legend("center", c("Relative retention", "Adjusted retention"), pch = c(17, 16), lty = c(2, 1),
+       lwd = 0.55, col = c(COL_REL, COL_ADJ), ncol = 2, bty = "n", cex = 0.95, pt.cex = 1.1, seg.len = 2.5)
+dev.off()
+
+# Figure 4: retention by cohort size at lag 5, with 5 and 10 classes.
+# The three series are shifted slightly left and right so that equal
+# values do not hide each other.
+depth_scenarios <- c("Duration-dependent exit", "Continuity link and duration-dependent exit",
+                     "Rank effect", "Rank effect, continuity channels")
+shift <- c(0.92, 1, 1.08)
+
+png(file.path(FIG_DIR, "Fig_depth_profiles.png"), width = 4800, height = 4700, res = 880)
+layout(matrix(c(1, 2, 3, 4, 5, 5), 3, 2, byrow = TRUE), heights = c(6.4, 6.4, 1.2))
+par(mar = c(4.2, 4.4, 2.8, 0.5), mgp = c(2.6, 0.8, 0))
+for (s in depth_scenarios) {
+  d <- scen[scen$label == s & scen$lag == 5 & scen$depth %in% DEPTHS, ]
+  d <- d[order(d$depth), ]
+  plot(NA, xlim = c(4.4, 56), ylim = c(-0.05, 1), log = "x", xaxt = "n",
+       xlab = "Top-k cohort (k)", ylab = "Relative retention", main = PAPER_NAME[[s]],
+       cex.main = 1.0, cex.lab = 1.0, cex.axis = 1.0)
+  axis(1, DEPTHS, cex.axis = 1.0)
+  abline(h = 0, col = "grey50", lwd = 1)
+  lines(d$depth * shift[1], d$Pi, col = COL_REL, lwd = 0.8, lty = 2)
+  points(d$depth * shift[1], d$Pi, pch = 17, col = COL_REL, cex = 0.85)
+  lines(d$depth * shift[2], d$PiC5, col = COL_COARSE, lwd = 0.8, lty = 3)
+  points(d$depth * shift[2], d$PiC5, pch = 15, col = COL_COARSE, cex = 0.85)
+  lines(d$depth * shift[3], d$PiC, col = COL_ADJ, lwd = 0.8)
+  points(d$depth * shift[3], d$PiC, pch = 16, col = COL_ADJ, cex = 0.85)
+}
+par(mar = c(0, 0, 0, 0))
+plot.new()
+legend("center", c("Relative retention", "Adjusted, 5 classes", "Adjusted, 10 classes"),
+       pch = c(17, 15, 16), lty = c(2, 3, 1), lwd = 0.8, col = c(COL_REL, COL_COARSE, COL_ADJ),
+       ncol = 3, bty = "n", cex = 0.95, pt.cex = 1.4, seg.len = 2.5)
+dev.off()
 cat("Figures written to", FIG_DIR, "\n")
 
-# =====================================================================================
-# PART 4. CHECK AGAINST THE PUBLISHED RESULTS (confirm mode)
-# =====================================================================================
-if (MODE_RUN == "confirm") {
-  got <- read.csv(file.path(OUT_ROOT, "continuity_confirm", "tables", "hypotheses.csv"))
-  ref_est <- c(0.00212311336126202, 0.00964294425497948, 0.121226180882844, 0.00406385129804723, 0.0422137909471584,
-               0.043977615217399, 0.0387956796195177, 0.0407116456610549, 0.0498535880112676, 0.0576523916885987, 0.0424138790783613)
-  ref_dec <- c("Equivalent", "Equivalent", "Supported", "Equivalent", "Equivalent", "Supported", "Supported", "Supported", "Supported", "Supported", "Equivalent")
-  ok <- isTRUE(all.equal(got$est, ref_est, tolerance = 1e-8)) && identical(got$decision, ref_dec)
-  cat(if (ok) "CHECK PASSED: results match the paper.\n" else "CHECK FAILED: results differ from the paper.\n")
+
+# Part 4. Check against the paper -------------------------------------------------
+
+if (MODE == "confirm") {
+  paper_est <- c(0.00212311336126202, 0.00964294425497948, 0.121226180882844,
+                 0.00406385129804723, 0.0422137909471584, 0.043977615217399,
+                 0.0387956796195177, 0.0407116456610549, 0.0498535880112676,
+                 0.0576523916885987, 0.0424138790783613)
+  paper_dec <- c("Equivalent", "Equivalent", "Supported", "Equivalent", "Equivalent",
+                 "Supported", "Supported", "Supported", "Supported", "Supported", "Equivalent")
+  same <- isTRUE(all.equal(hyp$est, paper_est, tolerance = 1e-8)) && identical(hyp$decision, paper_dec)
+  cat(if (same) "CHECK PASSED: results match the paper.\n" else "CHECK FAILED: results differ from the paper.\n")
 }
-cat("Done in", round(as.numeric(difftime(Sys.time(), t_start, units = "mins")), 1), "minutes. Results are in", OUT_ROOT, "\n")
+
+minutes <- round(as.numeric(difftime(Sys.time(), t_start, units = "mins")), 1)
+cat("Done in", minutes, "minutes. Results are in", OUT_ROOT, "\n")

@@ -9,7 +9,7 @@ Open `adjusted_retention.R`, set `OUT_ROOT` (the output folder is created automa
 ## Files
 
 * `adjusted_retention.R`: complete code (simulation, tests and tables, figures, check).
-* `frozen/`: the simulation and tables scripts and the protocol as frozen before the confirmatory run, with their SHA-256 checksums (`FREEZE_continuity.txt`). `adjusted_retention.R` contains these scripts unchanged.
+* `frozen/`: the simulation and tables scripts and the protocol as frozen before the confirmatory run, with their SHA-256 checksums (`FREEZE_continuity.txt`). `adjusted_retention.R` does the same computations, rewritten to be easier to read, and gives identical results.
 
 Seeds: pilot 1101, exploration 7931, confirmation 9523.
 
