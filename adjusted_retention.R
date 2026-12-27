@@ -513,7 +513,7 @@ for (j in seq_along(panel_depths)) {
   d <- d[match(scen_names, d$label), ]
   par(mar = c(5.6, if (j == 1) 9.6 else 0.5, 2.4, 0.5), mgp = c(3.4, 0.7, 0))
   plot(NA, xlim = c(-0.05, 1), ylim = c(0.5, length(y) + 0.5), yaxt = "n",
-       xlab = "Relative\nretention", ylab = "", main = panel_titles[j],
+       xlab = "Indicator\nvalue", ylab = "", main = panel_titles[j],
        cex.main = 1.05, cex.lab = 1, cex.axis = 0.95)
   abline(v = 0, col = "grey50")
   abline(h = y, col = "grey90")
@@ -536,7 +536,7 @@ par(mar = c(3.3, 3.9, 3.7, 1.0), mgp = c(2.1, 0.7, 0))
 for (s in lag_scenarios) {
   d <- scen[scen$label == s & scen$depth == 20, ]
   d <- d[order(d$lag), ]
-  plot(NA, xlim = c(1, 10), ylim = c(-0.05, 1), xlab = "Lag (periods)", ylab = "Relative retention",
+  plot(NA, xlim = c(1, 10), ylim = c(-0.05, 1), xlab = "Lag (periods)", ylab = "Indicator value",
        main = PAPER_NAME[[s]], cex.main = 1.0, cex.lab = 1.0, cex.axis = 1.0)
   abline(h = 0, col = "grey50", lwd = 1)
   lines(d$lag, d$Pi, col = COL_REL, lwd = 0.55, lty = 2)
@@ -564,7 +564,7 @@ for (s in depth_scenarios) {
   d <- scen[scen$label == s & scen$lag == 5 & scen$depth %in% DEPTHS, ]
   d <- d[order(d$depth), ]
   plot(NA, xlim = c(4.4, 56), ylim = c(-0.05, 1), log = "x", xaxt = "n",
-       xlab = "Top-k cohort (k)", ylab = "Relative retention", main = PAPER_NAME[[s]],
+       xlab = "Top-k cohort (k)", ylab = "Indicator value", main = PAPER_NAME[[s]],
        cex.main = 1.0, cex.lab = 1.0, cex.axis = 1.0)
   axis(1, DEPTHS, cex.axis = 1.0)
   abline(h = 0, col = "grey50", lwd = 1)
