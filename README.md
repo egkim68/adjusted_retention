@@ -1,19 +1,43 @@
 # A Duration-Adjusted Retention Indicator for Ranked Lists
 
-Simulation code for the paper. R 4.3 or later, base packages only.
+Code for the paper. R 4.3 or later, base R only.
 
-## How to run
+## Use the indicator on your own list
 
-Open `adjusted_retention.R`, set `OUT_ROOT` (the output folder is created automatically), and copy and paste the whole file into the R console. The run takes about 12-20 minutes. It writes the replication data, the hypothesis tests and tables (CSV), and the figures (PNG), and it ends by checking the results against the published values. The numbers are identical on Windows, macOS, and Linux.
+1. Make a CSV file with one row per member and period, and three columns:
+
+   | period | id | rank |
+   |---|---|---|
+   | 2015 | Journal A | 1 |
+   | 2015 | Journal B | 2 |
+   | 2016 | Journal A | 1 |
+
+   Periods must be consecutive (for example, every year from 2010 to 2024).
+
+2. Paste `compute_adjusted_retention.R` into the R console.
+
+3. Run:
+
+   ```r
+   my_list <- read.csv("my_list.csv")
+   adjusted_retention(my_list, start = 2015, k = 50, lag = 5)
+   ```
+
+   This follows the top 50 members of 2015 for 5 years. The result shows
+   relative retention and adjusted retention. Adjusted retention near 0 means
+   the top members stayed no more often than members with the same time on
+   the list.
+
+## Reproduce the paper
+
+Open `adjusted_retention.R`, set `OUT_ROOT` to any folder, and paste the whole
+file into the R console. It takes about 12-20 minutes, writes the tables (CSV)
+and figures (PNG), and ends by checking the results against the paper.
 
 ## Files
 
-* `adjusted_retention.R`: complete code (simulation, tests and tables, figures, check).
-* `compute_adjusted_retention.R`: a short function that computes relative and adjusted retention for your own list (one row per member and period: `period`, `id`, `rank`). It includes the worked example of Appendix B.
-* `frozen/`: the simulation and tables scripts and the protocol as frozen before the confirmatory run, with their SHA-256 checksums (`FREEZE_continuity.txt`). `adjusted_retention.R` does the same computations, rewritten to be easier to read, and gives identical results.
+* `compute_adjusted_retention.R`: the indicator for your own data, with the worked example of Appendix B.
+* `adjusted_retention.R`: the full simulation, tests, tables, and figures.
+* `frozen/`: the scripts and protocol as frozen before the confirmatory run, with their SHA-256 checksums. `adjusted_retention.R` does the same computations in a more readable form and gives identical results.
 
-Seeds: pilot 1101, exploration 7931, confirmation 9523.
-
-## Terms
-
-The code and protocol use earlier names. `Pi` is relative retention, `PiC` is adjusted retention (10 duration classes), `PiC5` is adjusted retention with 5 classes, and "continuity" or `ten` is uninterrupted duration on the list.
+Seeds: pilot 1101, exploration 7931, confirmation 9523. In the code, `Pi` is relative retention, `PiC` is adjusted retention (10 duration classes), and `PiC5` uses 5 classes.
