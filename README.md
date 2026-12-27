@@ -37,7 +37,7 @@ and figures (PNG), and ends by checking the results against the paper.
 Two short scripts cover the rest of the paper. Run them from this folder.
 
 * `linked_trait_check.R`: the additional run with hidden stability linked to rank (Table 3, lower part). About a minute.
-* `arwu_example.R`: the ARWU illustration in Appendix B. The ranking data are not included; copy the top 20 of each year from the ShanghaiRanking website into a CSV file as described at the top of the script.
+* `arwu_example.R`: the ARWU illustration in Appendix B. The ranking data are not included; copy the top 20 of each year from the ShanghaiRanking website into a CSV file as described at the top of the script, using the same name for a university in every year.
 
 ## Files
 
