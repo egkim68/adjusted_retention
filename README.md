@@ -8,9 +8,12 @@ Code for the paper. R 4.3 or later, base R only.
 
    | period | id | rank |
    |---|---|---|
-   | 2015 | Journal A | 1 |
-   | 2015 | Journal B | 2 |
-   | 2016 | Journal A | 1 |
+   | 2015 | Member A | 1 |
+   | 2015 | Member B | 2 |
+   | 2016 | Member A | 1 |
+
+   A member can be anything that is ranked repeatedly: a university, a
+   journal, a firm, a researcher. Use the same id for a member in every period.
 
    Periods must be consecutive (for example, every year from 2010 to 2024).
 
