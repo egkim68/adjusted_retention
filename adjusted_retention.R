@@ -513,6 +513,9 @@ layout(rbind(1:5, c(6, 6, 6, 6, 6)), widths = c(1.75, 1, 1, 1, 1), heights = c(6
 par(mar = c(5.6, 0, 2.4, 0.3))
 plot(NA, xlim = c(0, 1), ylim = c(0.5, length(y) + 0.5), axes = FALSE, xlab = "", ylab = "")
 text(1, y, axis_names[scen_names], adj = 1, cex = 0.95, xpd = NA)
+# Group the scenarios: the first four have no rank effect, the last two have one
+segments(0.10, c(2.6, 0.6), 0.10, c(6.4, 2.4), col = "grey40", lwd = 1.5)
+text(0.04, c(4.5, 1.5), c("No rank effect", "Rank effect"), srt = 90, cex = 0.9, font = 2, xpd = NA)
 
 for (j in seq_along(panel_depths)) {
   d <- fig_scen[fig_scen$depth == panel_depths[j], ]
@@ -530,6 +533,7 @@ for (j in seq_along(panel_depths)) {
   }
   abline(v = 0, col = "grey50")
   abline(h = y, col = grid_col)
+  abline(h = 2.5, col = "grey40", lwd = 1.5, lty = 2)   # between the two groups
   points(d$Pi, y + 0.17, pch = 17, col = COL_REL, cex = 0.9)
   points(d$PiC, y - 0.17, pch = 16, col = COL_ADJ, cex = 0.9)
 }
